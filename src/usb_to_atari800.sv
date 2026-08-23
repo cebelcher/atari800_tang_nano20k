@@ -7,9 +7,32 @@
 //   keyboard_response[0] = 0  when atari_keyboard[~keyboard_scan] is set
 //   keyboard_response[1] = 0  when:
 //     scan[5:4]==00 and break is pressed
-//     scan[5:4]==10 and shift is pressed
+//     scan[5:4]==10 and "shift line" is asserted (see below)
 //     scan[5:4]==11 and control is pressed
 //   Default response = 2'b11 (no key)
+//
+// ── Glyph-matching design ──────────────────────────────────────────────────
+// The Atari's own keyboard legend does NOT match a PC/USB keyboard: the
+// number-row shift symbols differ (e.g. Atari Shift+8 = '@', not '*'), and
+// several PC symbols (+ * - = < >) are dedicated UNSHIFTED keys on the Atari
+// rather than shifted digits/punctuation. Because the target ROM decodes
+// (matrix bit, shift-line) into ATASCII using its OWN fixed table, matching
+// a PC keycap sometimes means sending a DIFFERENT matrix bit than the
+// same-looking USB key, and/or forcing the shift line to a value that
+// disagrees with whether the user is physically holding Shift.
+//
+// This mapping was built from Ian Chadwick's "Mapping the Atari" keyboard
+// code table, and every entry has been independently cross-checked against
+// the exact ICODE-in-KEYCODE-order DATA statements from Compute!'s "Reading
+// the Keyboard Codes" (Program 1) - a non-OCR'd primary source - converted
+// to ATASCII via its documented subroutine. Every override below matches.
+//
+// Known gaps (no Atari equivalent exists - left unmapped):
+//   { }   - neither exists in ATASCII. The nearest candidate isn't even a
+//           character: the '<' key's shifted slot produces the Shift-Clear
+//           (clear screen) function code, not a '}' glyph, and the '>' key's
+//           shifted slot is an explicitly unassigned KEYCODE combination.
+//   ~     - no tilde in ATASCII; Grave/Tilde stays BREAK-only as before
 
 module usb_to_atari800 (
     input  wire        clk,
@@ -82,15 +105,18 @@ function automatic [6:0] hid2atari;
         8'h2A: hid2atari = 7'd52;  // Backspace (Delete on Atari)
         8'h2B: hid2atari = 7'd44;  // Tab
         8'h2C: hid2atari = 7'd33;  // Space
-        // Punctuation
-        8'h2D: hid2atari = 7'd54;  // - (minus)
-        8'h2E: hid2atari = 7'd55;  // = (equals)
-        8'h2F: hid2atari = 7'd14;  // [ → Atari Up (same key on Atari keyboard)
-        8'h30: hid2atari = 7'd15;  // ] → Atari Down
-        8'h31: hid2atari = 7'd7;   // \ → Atari Right
-        8'h32: hid2atari = 7'd7;   // ISO Non-US #/~ (key next to ISO Enter, often |\) → same as ANSI \ → Atari * key
+        // Punctuation. Bit assignments below are each key's real Atari
+        // matrix position (verified against the KEYCODE table) - these are
+        // the UNSHIFTED/base-glyph targets. Shifted-glyph targets, and any
+        // key whose PC glyph needs a different Atari key entirely, are
+        // handled in hid_override() below, not here.
+        8'h2D: hid2atari = 7'd14;  // - (minus)  [was wrongly 54 = the '<' key]
+        8'h2E: hid2atari = 7'd15;  // = (equals) [was wrongly 55 = the '>' key]
+        // 8'h2F ([) and 8'h30 (]) have no simple base mapping - see hid_override
+        // 8'h31 (\) has no simple base mapping - both cases need hid_override
+        // 8'h32 (ISO Non-US key) - not present on a US keyboard, unmapped
         8'h33: hid2atari = 7'd2;   // ; (semicolon)
-        8'h34: hid2atari = 7'd6;   // ' → Atari Left
+        // 8'h34 (') has no simple base mapping - both cases need hid_override
         8'h36: hid2atari = 7'd32;  // , (comma)
         8'h37: hid2atari = 7'd34;  // . (period)
         8'h38: hid2atari = 7'd38;  // / (slash)
@@ -113,11 +139,68 @@ function automatic [6:0] hid2atari;
     endcase
 endfunction
 
-// ── Build atari_keyboard and special flags from current key slots ─────────────
-wire [6:0] p1 = hid2atari(key1);
-wire [6:0] p2 = hid2atari(key2);
-wire [6:0] p3 = hid2atari(key3);
-wire [6:0] p4 = hid2atari(key4);
+// ── Shift-line override table ────────────────────────────────────────────────
+// For the handful of keys where matching the PC glyph requires a DIFFERENT
+// Atari matrix bit and/or a FORCED shift-line value (regardless of whether
+// the user is physically holding Shift), this table gives {active, bit,
+// shift_value}. Every other key (letters, most punctuation, 1/3/4/5/9/0)
+// needs no override: its base bit stays the same whether shifted or not,
+// and the Atari's own shift-line behavior already matches the PC glyph.
+function automatic [7:0] hid_override;
+    input [7:0] hid;
+    input       shift;
+    reg   [7:0] r; // {active, bit[5:0], shift_value}
+    begin
+        r = 8'b0; // inactive by default
+        case (hid)
+            8'h1F: if (shift) r = {1'b1, 6'd53, 1'b1}; // Shift+2 -> '@' (bit53='8' key, shifted)
+            8'h23: if (shift) r = {1'b1, 6'd7,  1'b1}; // Shift+6 -> '^' (bit7 ='*' key, shifted)
+            8'h24: if (shift) r = {1'b1, 6'd27, 1'b1}; // Shift+7 -> '&' (bit27='6' key, shifted)
+            8'h25: if (shift) r = {1'b1, 6'd7,  1'b0}; // Shift+8 -> '*' (bit7 ='*' key, UNshifted)
+            8'h2E: if (shift) r = {1'b1, 6'd6,  1'b0}; // Shift+= -> '+' (bit6 ='+' key, UNshifted)
+            8'h2F: if (!shift) r = {1'b1, 6'd32, 1'b1}; // '['      -> bit32 (',' key), shifted
+            8'h30: if (!shift) r = {1'b1, 6'd34, 1'b1}; // ']'      -> bit34 ('.' key), shifted
+            8'h31: r = shift ? {1'b1, 6'd15, 1'b1}      // Shift+\ -> '|' (bit15='=' key, shifted)
+                             : {1'b1, 6'd6,  1'b1};     // '\'      -> bit6 ('+' key), shifted
+            8'h34: r = shift ? {1'b1, 6'd30, 1'b1}      // Shift+' -> '"' (bit30='2' key, shifted)
+                             : {1'b1, 6'd51, 1'b1};     // '''      -> bit51 ('7' key), shifted
+            8'h36: if (shift) r = {1'b1, 6'd54, 1'b0}; // Shift+, -> '<' (bit54='<' key, UNshifted)
+            8'h37: if (shift) r = {1'b1, 6'd55, 1'b0}; // Shift+. -> '>' (bit55='>' key, UNshifted)
+            default: r = 8'b0;
+        endcase
+        hid_override = r;
+    end
+endfunction
+
+// ── Modifiers ─────────────────────────────────────────────────────────────
+wire shift_pressed   = key_modifiers[1] | key_modifiers[5]; // LShift | RShift
+
+// ── Resolve each key slot: {unmapped, bit[5:0]} for the matrix, plus the
+// shift-line value THIS key needs asserted (only meaningful while pressed).
+function automatic [7:0] resolve; // {unmapped, bit[5:0], shift_needed}
+    input [7:0] hid;
+    input       shift;
+    reg   [6:0] base;
+    reg   [7:0] ovr;
+    begin
+        base = hid2atari(hid);
+        ovr  = hid_override(hid, shift);
+        if (ovr[7])
+            resolve = {1'b0, ovr[6:1], ovr[0]};       // override: {unmapped=0, bit, shift_needed}
+        else
+            resolve = {base[6], base[5:0], shift};    // natural passthrough of physical shift
+    end
+endfunction
+
+wire [7:0] r1 = resolve(key1, shift_pressed);
+wire [7:0] r2 = resolve(key2, shift_pressed);
+wire [7:0] r3 = resolve(key3, shift_pressed);
+wire [7:0] r4 = resolve(key4, shift_pressed);
+
+wire [6:0] p1 = r1[7:1];
+wire [6:0] p2 = r2[7:1];
+wire [6:0] p3 = r3[7:1];
+wire [6:0] p4 = r4[7:1];
 
 // OR in each valid key as a one-hot bit in the 64-bit keyboard state
 wire [63:0] atari_keyboard =
@@ -128,8 +211,21 @@ wire [63:0] atari_keyboard =
     // Right Alt (modifier[6]) → Atari Inverse Video (bit 39)
     (key_modifiers[6] ? 64'h0000_0080_0000_0000 : 64'd0);
 
-// Modifiers
-wire shift_pressed   = key_modifiers[1] | key_modifiers[5]; // LShift | RShift
+// The shift line actually sent to the matrix: whichever pressed key carries
+// an explicit shift_needed wins (there's only one shared shift line, same
+// hardware limitation the real POKEY has); with nothing pressed, or nothing
+// requiring a specific value, it simply follows the physical Shift key.
+wire p1_valid = (p1[6] == 0);
+wire p2_valid = (p2[6] == 0);
+wire p3_valid = (p3[6] == 0);
+wire p4_valid = (p4[6] == 0);
+
+wire atari_shift_line =
+    p1_valid ? r1[0] :
+    p2_valid ? r2[0] :
+    p3_valid ? r3[0] :
+    p4_valid ? r4[0] :
+    shift_pressed;
 
 // Arrow keys imply CTRL: on the Atari the cursor keys ARE -/=/+/*-with-CTRL, so a
 // PC arrow key should move the cursor directly instead of typing the bare key.
@@ -158,8 +254,8 @@ wire       key_hit = atari_keyboard[~keyboard_scan];
 
 assign keyboard_response[0] = ~key_hit;
 assign keyboard_response[1] =
-    ~( (keyboard_scan[5:4] == 2'b00 && break_pressed)   |
-       (keyboard_scan[5:4] == 2'b10 && shift_pressed)   |
+    ~( (keyboard_scan[5:4] == 2'b00 && break_pressed)      |
+       (keyboard_scan[5:4] == 2'b10 && atari_shift_line)   |
        (keyboard_scan[5:4] == 2'b11 && control_pressed) );
 
 endmodule
